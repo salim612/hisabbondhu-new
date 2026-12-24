@@ -1,0 +1,102 @@
+name: Build HisabBondhu APK v2.3.0
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack Source ZIP and Verify Project
+        id: prep
+        run: |
+          ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            unzip -o "$ZIP_FILE"
+          fi
+          if [ -f build.gradle.kts ] && [ -f app/build.gradle.kts ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Upload HisabBondhu-v2-Android-Source.zip to main branch to build APK."
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.prep.outputs.ready == 'true'
+        with:
+          node-version: '22'
+      - name: Build Bundled Web App and OTA Bundle
+        if: steps.prep.outputs.ready == 'true'
+        run: |
+          if [ -f web/package.json ]; then
+            cd web
+            npm install --legacy-peer-deps --no-audit --no-fund
+            DISABLE_PWA=true npm run build
+            cd ..
+            rm -rf app/src/main/assets
+            mkdir -p app/src/main/assets
+            cp -r web/dist/* app/src/main/assets/
+            test -f app/src/main/assets/index.html
+            rm -f HisabBondhu-OTA.zip
+            (cd app/src/main/assets && zip -r ../../../HisabBondhu-OTA.zip .)
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.prep.outputs.ready == 'true'
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Cache Android Debug Keystore
+        if: steps.prep.outputs.ready == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android
+          key: hisabbondhu-android-key-${{ github.repository }}
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.prep.outputs.ready == 'true'
+        with:
+          gradle-version: '8.9'
+      - name: Run Ledger Unit Tests
+        if: steps.prep.outputs.ready == 'true'
+        run: gradle testDebugUnitTest
+      - name: Build Release APK
+        if: steps.prep.outputs.ready == 'true'
+        env:
+          KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease
+          APK_SRC=$(ls -1 app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$APK_SRC" "HisabBondhu-v2.3.0.apk"
+      - uses: actions/upload-artifact@v4
+        if: steps.prep.outputs.ready == 'true'
+        with:
+          name: HisabBondhu-v2.3.0-APK
+          path: HisabBondhu-v2.3.0.apk
+      - uses: actions/upload-artifact@v4
+        if: steps.prep.outputs.ready == 'true' && hashFiles('HisabBondhu-OTA.zip') != ''
+        with:
+          name: HisabBondhu-v2.3.0-OTA-Bundle
+          path: HisabBondhu-OTA.zip
+      - name: Publish GitHub Release (Direct Update Link)
+        if: steps.prep.outputs.ready == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v2.3.0"
+          FILES="HisabBondhu-v2.3.0.apk"
+          if [ -f HisabBondhu-OTA.zip ]; then
+            FILES="$FILES HisabBondhu-OTA.zip"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $FILES --clobber
+          else
+            gh release create "$TAG" $FILES --title "HisabBondhu $TAG" --notes "Direct APK and In-App OTA Update Bundle for HisabBondhu $TAG" --latest
+          fi
